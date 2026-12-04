@@ -666,3 +666,22 @@ FATE_BENCH_BASELINE=b960882 node scripts/benchmark-view-updates.mjs \
 node scripts/benchmark-view-updates.mjs \
   --request-completeness chromium 10000 35 /tmp/fate-candidate.json
 ```
+
+On an Apple M5 Pro with Chromium 159.0.8154.6, six blocks compared stock
+(`b960882`), the initial cache implementation, and the revised cache. Each
+block ran the builds in a different order with 10,000 tasks and 35 samples per
+case. Values are milliseconds from the write to the DOM commit. Each column
+reports the median of six per-run percentiles.
+
+| Title edit                  | Stock p50 | Cache p50 | Stock p95 | Cache p95 |
+| --------------------------- | --------: | --------: | --------: | --------: |
+| Replace a string            |      3.47 |      0.55 |      3.93 |      0.79 |
+| Alternate a string and null |      3.91 |      4.09 |      4.43 |      4.51 |
+| After GC (all tasks live)   |      3.51 |      0.26 |      3.69 |      0.40 |
+| Edit an unrelated project   |      4.12 |      0.31 |      4.30 |      0.69 |
+| Reverse the task list       |     13.55 |     13.98 |     16.29 |     17.02 |
+
+The initial cache discarded its answer after every full GC pass. The next title
+edit took 8.03 ms at p50, even when GC removed nothing. The revised cache keeps
+the answer in that case. Both versions still recheck nullable titles and list
+reorders. Stock had the lower p50 in five of six blocks for each of those cases.

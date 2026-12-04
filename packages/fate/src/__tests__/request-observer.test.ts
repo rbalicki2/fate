@@ -52,6 +52,185 @@ test('shared request dependencies follow relationship changes and independent su
   stopFinal();
 });
 
+function setupFriendRequest() {
+  type User = { __typename: 'User'; friend: User | null; id: string; name: string };
+  const selected = view<User>()({ friend: { name: true }, name: true });
+  const client = createClient({
+    roots: { user: clientRoot<User, 'User'>('User') },
+    types: [{ fields: { friend: { type: 'User' } }, type: 'User' }],
+  });
+  client.write(
+    'User',
+    { friend: { id: '2', name: 'Two' }, id: '1', name: 'One' },
+    new Set(['friend.name', 'name']),
+  );
+  const observe = () =>
+    client.observeRequest({ user: { id: '1', view: selected } }, { mode: 'cache-only' });
+  return { client, observe, selected };
+}
+
+test('reuses observed request coverage across scalar writes and still reads the updated value', async () => {
+  const { client, observe, selected } = setupFriendRequest();
+  const observer = observe();
+  const stop = observer.subscribe(() => {});
+  const coverage = vi.spyOn(client.store, 'hasCoverage');
+  expect(observer.getSnapshot().status).toBe('ready');
+  expect(coverage).toHaveBeenCalledWith('User:2', 'name');
+  coverage.mockClear();
+
+  client.write('User', { id: '1', name: 'Updated' }, new Set(['name']));
+  await Promise.resolve();
+  const snapshot = observer.getSnapshot();
+  expect(snapshot.status).toBe('ready');
+  expect(coverage).not.toHaveBeenCalledWith('User:2', 'name');
+  expect((await client.readView(selected, snapshot.data!.user)).data).toMatchObject({
+    friend: { name: 'Two' },
+    name: 'Updated',
+  });
+  stop();
+});
+
+test.each(['first', 'last'])(
+  'a mixed write batch invalidates readiness when the scalar is written %s',
+  async (order) => {
+    const { client, observe, selected } = setupFriendRequest();
+    const observer = observe();
+    const listener = vi.fn();
+    const stop = observer.subscribe(listener);
+    expect(observer.getSnapshot().status).toBe('ready');
+    const replaceFriend = () =>
+      client.write('User', { friend: { id: '3' }, id: '1' }, new Set(['friend.id']));
+    const rename = () => client.write('User', { id: '1', name: 'Renamed' }, new Set(['name']));
+
+    client.store.transaction(() => {
+      if (order === 'first') {
+        rename();
+        replaceFriend();
+      } else {
+        replaceFriend();
+        rename();
+      }
+    });
+    expect(observer.getSnapshot().status).toBe('missing');
+    await Promise.resolve();
+    expect(observer.getSnapshot().status).toBe('missing');
+
+    listener.mockClear();
+    client.write('User', { id: '3', name: 'Three' }, new Set(['name']));
+    await Promise.resolve();
+    expect(listener).toHaveBeenCalledOnce();
+    const snapshot = observer.getSnapshot();
+    expect(snapshot.status).toBe('ready');
+    expect((await client.readView(selected, snapshot.data!.user)).data).toMatchObject({
+      friend: { name: 'Three' },
+      name: 'Renamed',
+    });
+    stop();
+  },
+);
+
+test('node-list coverage follows missing records, replacement hydration and the last unsubscribe', async () => {
+  const { client, selected } = setupFriendRequest();
+  const request = { user: { ids: ['1', '3'], view: selected } };
+  const observe = () => client.observeRequest(request, { mode: 'cache-only' });
+  const observer = observe();
+  const listener = vi.fn();
+  const stop = observer.subscribe(listener);
+  const coverage = vi.spyOn(client.store, 'hasCoverage');
+  expect(observer.getSnapshot().status).toBe('missing');
+  expect(coverage).toHaveBeenCalledWith('User:2', 'name');
+  coverage.mockClear();
+
+  client.write('User', { id: '1', name: 'Renamed' }, new Set(['name']));
+  await Promise.resolve();
+  expect(observer.getSnapshot().status).toBe('missing');
+  expect(coverage).not.toHaveBeenCalledWith('User:2', 'name');
+
+  const partial = client.dehydrate();
+  client.write('User', { friend: null, id: '3', name: 'Three' }, new Set(['friend', 'name']));
+  await Promise.resolve();
+  expect(observer.getSnapshot().status).toBe('ready');
+  const complete = client.dehydrate();
+  client.hydrate(partial, { merge: 'replace' });
+  expect(observer.getSnapshot().status).toBe('missing');
+  client.hydrate(complete, { merge: 'replace' });
+  expect(observer.getSnapshot().status).toBe('ready');
+  await Promise.resolve();
+
+  stop();
+  listener.mockClear();
+  client.deleteRecord('User', '3');
+  await Promise.resolve();
+  expect(listener).not.toHaveBeenCalled();
+  const next = observe();
+  const stopNext = next.subscribe(() => {});
+  expect(next.getSnapshot().status).toBe('missing');
+  stopNext();
+});
+
+test('a nullable scalar stays covered while a new relationship can be incomplete', async () => {
+  const { client, observe } = setupFriendRequest();
+  const observer = observe();
+  const stop = observer.subscribe(() => {});
+  expect(observer.getSnapshot().status).toBe('ready');
+
+  for (const name of [null, 'Updated']) {
+    client.write('User', { id: '1', name }, new Set(['name']));
+    await Promise.resolve();
+    expect(observer.getSnapshot().status).toBe('ready');
+  }
+  client.write('User', { friend: null, id: '1' }, new Set(['friend']));
+  await Promise.resolve();
+  expect(observer.getSnapshot().status).toBe('ready');
+  client.write('User', { friend: { id: '3' }, id: '1' }, new Set(['friend.id']));
+  await Promise.resolve();
+  expect(observer.getSnapshot().status).toBe('missing');
+  stop();
+});
+
+test('rollback restores request completeness after an optimistic relationship and scalar edit', async () => {
+  const { client, observe, selected } = setupFriendRequest();
+  const observer = observe();
+  const stop = observer.subscribe(() => {});
+  expect(observer.getSnapshot().status).toBe('ready');
+  const rollback = client.store.optimisticUpdate(() => {
+    client.write('User', { friend: { id: '3' }, id: '1' }, new Set(['friend.id']));
+  });
+  await Promise.resolve();
+  expect(observer.getSnapshot().status).toBe('missing');
+  client.write('User', { id: '1', name: 'Confirmed' }, new Set(['name']));
+  await Promise.resolve();
+  expect(observer.getSnapshot().status).toBe('missing');
+
+  rollback();
+  await Promise.resolve();
+  const snapshot = observer.getSnapshot();
+  expect(snapshot.status).toBe('ready');
+  expect((await client.readView(selected, snapshot.data!.user)).data).toMatchObject({
+    friend: { name: 'Two' },
+    name: 'Confirmed',
+  });
+  stop();
+});
+
+test('an observed request stays ready through GC and follows later relationship edits', async () => {
+  const { client, observe } = setupFriendRequest();
+  const observer = observe();
+  const stop = observer.subscribe(() => {});
+  expect(observer.getSnapshot().status).toBe('ready');
+  client.write('User', { id: '3', name: 'Orphan' }, new Set(['name']));
+  client.gc();
+  expect(client.store.read('User:3')).toBeUndefined();
+  expect(observer.getSnapshot().status).toBe('ready');
+  client.write('User', { friend: { id: '3' }, id: '1' }, new Set(['friend.id']));
+  await Promise.resolve();
+  expect(observer.getSnapshot().status).toBe('missing');
+  client.write('User', { id: '3', name: 'Restored' }, new Set(['name']));
+  await Promise.resolve();
+  expect(observer.getSnapshot().status).toBe('ready');
+  stop();
+});
+
 test('publishes new value-query results by identity without inspecting their properties', async () => {
   const propertyRead = vi.fn(() => 'same');
   const value = () => Object.defineProperty({}, 'content', { enumerable: true, get: propertyRead });

@@ -104,6 +104,7 @@ export type StoreChange =
       kind: 'record';
       patchPaths?: ReadonlySet<string>;
       paths?: Iterable<string>;
+      preservesCoverage?: true;
       referencesChanged: boolean;
     }>;
 
@@ -1233,7 +1234,14 @@ export class Store {
       }
     }
     if (change) {
-      this.notify(id, change.paths, true, change.referencesChanged, change.patchPaths);
+      this.notify(
+        id,
+        change.paths,
+        true,
+        change.referencesChanged,
+        change.patchPaths,
+        change.preservesCoverage,
+      );
     }
   }
 
@@ -1245,6 +1253,7 @@ export class Store {
   ): {
     patchPaths?: ReadonlySet<string>;
     paths: ReadonlySet<string>;
+    preservesCoverage?: true;
     referencesChanged: boolean;
   } | null {
     this.captureRecord(id);
@@ -1324,13 +1333,26 @@ export class Store {
 
     if (previous) {
       let hasChanges = changedPaths.size > 0;
+      let preservesCoverage = !hasChanges;
       const patchPaths = coveragePaths.some((path) => path.includes('.'))
         ? new Set(changedPaths)
         : undefined;
       for (const key of Object.keys(partial)) {
         const value = partial[key];
-        if (previous[key] !== value) {
+        const old = previous[key];
+        if (old !== value) {
           hasChanges = true;
+          // Null can satisfy a relationship selection without any child fields being present.
+          if (
+            old === undefined ||
+            value === undefined ||
+            typeof old === 'object' ||
+            typeof value === 'object' ||
+            key === '__typename' ||
+            key === 'id'
+          ) {
+            preservesCoverage = false;
+          }
           changedPaths.add(key);
           if (patchPaths) {
             collectRecordPatchPaths(
@@ -1353,7 +1375,12 @@ export class Store {
       const referencesChanged = this.recordReferencesChanged(previous, nextRecord, changedPaths);
       this.records.set(id, nextRecord);
       this.updateRecordReferenceIndexes(id, previous, nextRecord, changedPaths);
-      return { patchPaths, paths: changedPaths, referencesChanged };
+      return {
+        patchPaths,
+        paths: changedPaths,
+        preservesCoverage: preservesCoverage || undefined,
+        referencesChanged,
+      };
     } else {
       const nextRecord = { ...partial };
       this.records.set(id, nextRecord);
@@ -1500,9 +1527,17 @@ export class Store {
     confirmed = true,
     referencesChanged = false,
     patchPaths?: ReadonlySet<string>,
+    preservesCoverage?: true,
   ) {
     if (confirmed && !this.recordingLayer) {
-      this.publishChange({ key: id, kind: 'record', patchPaths, paths, referencesChanged });
+      this.publishChange({
+        key: id,
+        kind: 'record',
+        patchPaths,
+        paths,
+        preservesCoverage,
+        referencesChanged,
+      });
     }
     if (this.rebase) {
       return;
