@@ -174,10 +174,12 @@ test('a nullable scalar stays covered while a new relationship can be incomplete
   const stop = observer.subscribe(() => {});
   expect(observer.getSnapshot().status).toBe('ready');
 
+  const coverage = vi.spyOn(client.store, 'hasCoverage');
   for (const name of [null, 'Updated']) {
     client.write('User', { id: '1', name }, new Set(['name']));
     await Promise.resolve();
     expect(observer.getSnapshot().status).toBe('ready');
+    expect(coverage).not.toHaveBeenCalledWith('User:2', 'name');
   }
   client.write('User', { friend: null, id: '1' }, new Set(['friend']));
   await Promise.resolve();
@@ -185,6 +187,22 @@ test('a nullable scalar stays covered while a new relationship can be incomplete
   client.write('User', { friend: { id: '3' }, id: '1' }, new Set(['friend.id']));
   await Promise.resolve();
   expect(observer.getSnapshot().status).toBe('missing');
+  stop();
+});
+
+test('a partially covered relationship switches between null and its stored field coverage', () => {
+  const { client, observe } = setupFriendRequest();
+  // A lower-level merge can store an unnormalized value without expanding the coverage mask.
+  client.store.merge('User:1', { friend: null }, ['friend.id'], ['friend']);
+  const observer = observe();
+  const stop = observer.subscribe(() => {});
+  expect(observer.getSnapshot().status).toBe('ready');
+  for (const value of ['2', undefined, { id: '2' }]) {
+    client.store.merge('User:1', { friend: value }, []);
+    expect(observer.getSnapshot().status).toBe('missing');
+    client.store.merge('User:1', { friend: null }, []);
+    expect(observer.getSnapshot().status).toBe('ready');
+  }
   stop();
 });
 

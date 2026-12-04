@@ -188,6 +188,31 @@ export const expandStalePaths = (record: AnyRecord, paths: Iterable<string>) => 
   return [...stale];
 };
 
+const preservesFieldCoverage = (
+  key: string,
+  before: unknown,
+  after: unknown,
+  mask: FieldMask,
+): boolean => {
+  if (key === 'id' || key === '__typename') {
+    return false;
+  }
+  if (before === null || after === null) {
+    const value = before === null ? after : before;
+    // A null relationship is complete for any selection below it. A scalar falls back to the mask.
+    return (
+      (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') &&
+      (mask.all || mask.children.get(key)?.all === true)
+    );
+  }
+  return (
+    before !== undefined &&
+    after !== undefined &&
+    typeof before !== 'object' &&
+    typeof after !== 'object'
+  );
+};
+
 // Confirmed writes can carry a merged embedded object. Record which leaves
 // actually changed so persistence can apply the write to another tab's value.
 const collectRecordPatchPaths = (
@@ -1342,17 +1367,7 @@ export class Store {
         const old = previous[key];
         if (old !== value) {
           hasChanges = true;
-          // Null can satisfy a relationship selection without any child fields being present.
-          if (
-            old === undefined ||
-            value === undefined ||
-            typeof old === 'object' ||
-            typeof value === 'object' ||
-            key === '__typename' ||
-            key === 'id'
-          ) {
-            preservesCoverage = false;
-          }
+          preservesCoverage &&= preservesFieldCoverage(key, old, value, mask);
           changedPaths.add(key);
           if (patchPaths) {
             collectRecordPatchPaths(
