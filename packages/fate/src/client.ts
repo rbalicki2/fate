@@ -1,3 +1,4 @@
+import { createRequestCoverage } from './request-coverage.ts';
 import { withAliasSupport } from './alias-transport.ts';
 import {
   aliasedField,
@@ -726,6 +727,7 @@ const createNormalizationContext = (optimisticMutationId?: string): Normalizatio
 });
 
 type RequestListenerGroup = {
+  coverage?: ReturnType<typeof createRequestCoverage>;
   dependencies: Set<string>;
   descriptor: RequestDescriptor;
   dirty: boolean;
@@ -1021,6 +1023,7 @@ export class FateClient<
             ]
           : [`list:${change.key}`],
         change.kind === 'list' || change.referencesChanged,
+        change.kind === 'record' && change.preservesCoverage === true,
       );
     },
   );
@@ -1433,6 +1436,7 @@ export class FateClient<
     this.stalledRequests.clear();
     this.viewDataCache.clear();
     this.requestRevision++;
+    this.resetObservedRequestCoverage();
     notify();
   }
 
@@ -1773,6 +1777,7 @@ export class FateClient<
       }
     });
     this.requestRevision++;
+    this.resetObservedRequestCoverage();
   }
 
   /** @internal */
@@ -4571,11 +4576,19 @@ export class FateClient<
     group.dirty = false;
   }
 
-  private notifyRequests(dependencies: Iterable<string>, referencesChanged = true) {
+  private resetObservedRequestCoverage() {
+    for (const group of this.requestListenerGroups.values()) {
+      group.dirty = true;
+      group.coverage?.invalidate();
+    }
+  }
+
+  private notifyRequests(dependencies: Iterable<string>, referencesChanged = true, preservesCoverage = false) {
     this.requestRevision++;
     for (const dependency of dependencies) {
       for (const group of this.requestListenersByDependency.get(dependency) ?? []) {
         group.dirty ||= referencesChanged || group.dynamic;
+        if (!preservesCoverage) group.coverage?.invalidate();
         for (const listener of group.listeners) {
           this.pendingRequestListeners.add(listener);
         }
@@ -4739,6 +4752,7 @@ export class FateClient<
       if (group.listeners.size) {
         return;
       }
+      group.coverage?.dispose();
       this.requestListenerGroups.delete(descriptor.key);
       for (const dependency of group.dependencies) {
         const groups = this.requestListenersByDependency.get(dependency);
@@ -5333,6 +5347,7 @@ export class FateClient<
       },
     });
     this.requestRevision++;
+    this.resetObservedRequestCoverage();
 
     for (const id of this.stableRefs.keys()) {
       if (!markedRecords.has(id)) {
@@ -5958,7 +5973,15 @@ export class FateClient<
 
   private hasRequestData(request: RequestDescriptor, revalidate = false): boolean {
     // Equivalent active readers share coverage only for this store revision.
-    request = this.requestListenerGroups.get(request.key)?.descriptor ?? request;
+    const group = this.requestListenerGroups.get(request.key);
+    if (group && !group.dirty && !this.store.isRebasing && !revalidate) {
+      if (group.coverage) return group.coverage.read();
+      if (group.descriptor.items.every((item) => item.kind === 'node' || item.kind === 'nodes')) {
+        group.coverage = createRequestCoverage(() => this.checkRequestData(group.descriptor, false));
+        return group.coverage.read();
+      }
+    }
+    request = group?.descriptor ?? request;
     const cached = this.requestCoverage.get(request);
     if (
       !this.store.isRebasing &&
