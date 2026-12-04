@@ -685,3 +685,17 @@ The initial cache discarded its answer after every full GC pass. The next title
 edit took 8.03 ms at p50, even when GC removed nothing. The revised cache keeps
 the answer in that case. Both versions still recheck nullable titles and list
 reorders. Stock had the lower p50 in five of six blocks for each of those cases.
+
+A follow-up reused the cached answer when a fully covered field changes between
+null and a scalar. The table compares the cache above with the nullable-field
+change in a separate six-block run on the same fixture and hardware. Stock took
+4.85 ms at p50 and 5.24 ms at p95 on the nullable title case. All six blocks
+favored the follow-up on that case.
+
+| Title edit                | Prior p50 | New p50 | Prior p95 | New p95 |
+| ------------------------- | --------: | ------: | --------: | ------: |
+| Replace a string          |      0.61 |    0.60 |      1.05 |    1.10 |
+| Alternate string and null |      5.06 |    0.67 |      5.37 |    1.06 |
+| After GC (all tasks live) |      0.23 |    0.24 |      0.45 |    0.43 |
+| Edit an unrelated project |      0.65 |    0.74 |      1.06 |    1.14 |
+| Reverse the task list     |     13.19 |   13.14 |     16.61 |   15.01 |
