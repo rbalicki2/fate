@@ -640,3 +640,29 @@ LRU touches on memory hits, silent hydration and writes during GC.
 Final verification: `vp check --fix` and `vp run test:all` passed (1,596 tests
 across 145 files). No unbounded retention or functional regression was observed
 in these checks; timing figures describe the named fixtures, not every application.
+
+## Observed request completeness
+
+A cache-only request selects the ID, title, and completion flag of every task in
+a project. React renders the project ID and the first task's title. Each sample
+starts immediately before a write and ends when React commits the title to the
+DOM. The fixture checks both displayed values after every sample.
+
+The five cases edit one title, alternate its value between a string and null,
+edit it immediately after garbage collection, also change an unrelated project,
+or also reverse the observed project's task list. The GC case runs collection
+before starting the timer. The relationship cases include both writes in the
+timing. Each case discards 30 warmups and reports p50, p95, and raw samples in
+milliseconds. Only this fixture enables cross-origin isolation for higher timer
+resolution.
+
+Run both builds from the same checkout with the same installed browser:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm exec playwright install chromium
+FATE_BENCH_BASELINE=b960882 node scripts/benchmark-view-updates.mjs \
+  --request-completeness chromium 10000 35 /tmp/fate-stock.json
+node scripts/benchmark-view-updates.mjs \
+  --request-completeness chromium 10000 35 /tmp/fate-candidate.json
+```
