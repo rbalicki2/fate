@@ -726,6 +726,7 @@ const createNormalizationContext = (optimisticMutationId?: string): Normalizatio
 });
 
 type RequestListenerGroup = {
+  complete?: boolean;
   dependencies: Set<string>;
   descriptor: RequestDescriptor;
   dirty: boolean;
@@ -1021,6 +1022,7 @@ export class FateClient<
             ]
           : [`list:${change.key}`],
         change.kind === 'list' || change.referencesChanged,
+        change.kind === 'record' && change.preservesCoverage === true,
       );
     },
   );
@@ -1160,6 +1162,8 @@ export class FateClient<
     }
     this.collectionRootRevision++;
     this.clientState.install(schema, this.types);
+    this.requestRevision++;
+    this.resetObservedRequestCoverage();
     this.hydrationScope = `${this.hydrationScope}|client:${hashArgs({
       roots: Object.fromEntries(
         [...this.clientState.roots].map(([name, root]) => [
@@ -1433,6 +1437,7 @@ export class FateClient<
     this.stalledRequests.clear();
     this.viewDataCache.clear();
     this.requestRevision++;
+    this.resetObservedRequestCoverage();
     notify();
   }
 
@@ -1773,6 +1778,7 @@ export class FateClient<
       }
     });
     this.requestRevision++;
+    this.resetObservedRequestCoverage();
   }
 
   /** @internal */
@@ -4571,11 +4577,25 @@ export class FateClient<
     group.dirty = false;
   }
 
-  private notifyRequests(dependencies: Iterable<string>, referencesChanged = true) {
+  private resetObservedRequestCoverage() {
+    for (const group of this.requestListenerGroups.values()) {
+      group.dirty = true;
+      group.complete = undefined;
+    }
+  }
+
+  private notifyRequests(
+    dependencies: Iterable<string>,
+    referencesChanged = true,
+    preservesCoverage = false,
+  ) {
     this.requestRevision++;
     for (const dependency of dependencies) {
       for (const group of this.requestListenersByDependency.get(dependency) ?? []) {
         group.dirty ||= referencesChanged || group.dynamic;
+        if (!preservesCoverage) {
+          group.complete = undefined;
+        }
         for (const listener of group.listeners) {
           this.pendingRequestListeners.add(listener);
         }
@@ -4709,8 +4729,7 @@ export class FateClient<
   }
 
   private subscribeRequestDescriptor(descriptor: RequestDescriptor, callback: () => void) {
-    // Only the dependency graph is shared. Each reader keeps its own snapshot,
-    // request options and lifetime, including repeated subscriptions of one callback.
+    // Each subscription has its own lifetime, even when two readers pass the same callback.
     const listener = () => callback();
     let group = this.requestListenerGroups.get(descriptor.key);
     if (!group) {
@@ -5031,6 +5050,7 @@ export class FateClient<
     const selectedFields = new Map<EntityId, Set<string>>();
     const retainedDeferredKeys = new Map<EntityId, Set<string>>();
     const pinnedRecords = new Set<EntityId>();
+    let collectedFields = false;
 
     const markRecord = (entityId: EntityId | null | undefined) => {
       if (!entityId || markedRecords.has(entityId)) {
@@ -5314,6 +5334,7 @@ export class FateClient<
         }
       }
       if (released.size) {
+        collectedFields = true;
         this.store.collectRecordFields(entityId, released);
         this.clientState.collect(entityId);
         this.viewDataCache.collectFields(entityId, released);
@@ -5333,6 +5354,9 @@ export class FateClient<
       },
     });
     this.requestRevision++;
+    if (collectedFields || swept.records.size || swept.lists.size || swept.interrupted) {
+      this.resetObservedRequestCoverage();
+    }
 
     for (const id of this.stableRefs.keys()) {
       if (!markedRecords.has(id)) {
@@ -5957,8 +5981,18 @@ export class FateClient<
   }
 
   private hasRequestData(request: RequestDescriptor, revalidate = false): boolean {
-    // Equivalent active readers share coverage only for this store revision.
-    request = this.requestListenerGroups.get(request.key)?.descriptor ?? request;
+    // A static node selection stays complete across edits to already present scalars.
+    const group = this.requestListenerGroups.get(request.key);
+    if (group && !group.dirty && !this.store.isRebasing && !revalidate) {
+      if (group.complete !== undefined) {
+        return group.complete;
+      }
+      if (group.descriptor.items.every((item) => item.kind === 'node' || item.kind === 'nodes')) {
+        group.complete = this.checkRequestData(group.descriptor, false);
+        return group.complete;
+      }
+    }
+    request = group?.descriptor ?? request;
     const cached = this.requestCoverage.get(request);
     if (
       !this.store.isRebasing &&
