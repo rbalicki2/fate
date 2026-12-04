@@ -5,14 +5,22 @@ import { tmpdir } from 'node:os';
 import { relative, resolve } from 'node:path';
 import process from 'node:process';
 import { URL, URLSearchParams } from 'node:url';
+import { parseArgs } from 'node:util';
 import { chromium, webkit } from '@playwright/test';
 import { build, preview } from 'vite';
 
-const [engine = 'chromium', records = '1000', samples = '15', reportPath] = process.argv.slice(2);
+const { positionals, values } = parseArgs({
+  allowPositionals: true,
+  options: { 'request-completeness': { type: 'boolean' } },
+});
+const [engine = 'chromium', records = '1000', samples = '15', reportPath] = positionals;
+const pageName = values['request-completeness']
+  ? 'request-completeness-benchmark.html'
+  : 'view-updates-benchmark.html';
 const browserType = { chromium, webkit }[engine];
 if (!browserType || ![records, samples].every((n) => Number.isSafeInteger(+n) && +n > 0)) {
   throw new Error(
-    'Usage: benchmark-view-updates.mjs [chromium|webkit] [records] [samples] [report.json]',
+    'Usage: benchmark-view-updates.mjs [--request-completeness] [chromium|webkit] [records] [samples] [report.json]',
   );
 }
 const repository = resolve(import.meta.dirname, '..');
@@ -26,7 +34,7 @@ try {
     build: {
       minify: true,
       outDir,
-      rollupOptions: { input: resolve(root, 'view-updates-benchmark.html') },
+      rollupOptions: { input: resolve(root, pageName) },
       target: 'esnext',
     },
     configFile: false,
@@ -59,7 +67,16 @@ try {
     build: { outDir },
     configFile: false,
     logLevel: 'error',
-    preview: { host: 'localhost', port: 0 },
+    preview: {
+      headers: values['request-completeness']
+        ? {
+            'Cross-Origin-Embedder-Policy': 'require-corp',
+            'Cross-Origin-Opener-Policy': 'same-origin',
+          }
+        : undefined,
+      host: 'localhost',
+      port: 0,
+    },
     root,
   });
   browser = await browserType.launch();
@@ -68,7 +85,7 @@ try {
   const run = async () => {
     await page.goto(
       new URL(
-        `view-updates-benchmark.html?${new URLSearchParams({ records, samples })}`,
+        `${pageName}?${new URLSearchParams({ records, samples })}`,
         server.resolvedUrls.local[0],
       ).href,
     );
